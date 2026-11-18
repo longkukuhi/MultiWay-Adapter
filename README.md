@@ -1,27 +1,51 @@
-# [MultiWay-Adapater: Adapting large-scale multi-modal models for scalable image-text retrieval]
+# MultiWay-Adapter
 
-Official PyTorch implementation and pretrained models of paper: MultiWay-Adapater: Adapting large-scale multi-modal models for scalable image-text retrieval. 
+MultiWay-Adapter adapts a BEiT-3 vision-language encoder for image-to-text and text-to-image retrieval. The adapter learns task-specific features while an alignment enhancer helps match the two modalities. This repository includes the model, retrieval dataset preparation code and fine-tuning entry point. [Paper](https://arxiv.org/abs/2309.01516).
 
+## Prepare an experiment
 
-#### Run SimMIM with distributed training:
+1. Use a CUDA PyTorch 1.x environment for the included training code. [utils.py](utils.py) imports `torch._six`. Install the [dependencies](requirements.txt) and the `wandb` package, which the runner imports even when its logging flag is off.
+2. Download a [BEiT-3 retrieval initialization checkpoint](https://github.com/microsoft/unilm/tree/master/beit3#pretrained-models). The repository includes [beit3.spm](beit3.spm), the tokenizer used to encode the captions.
+3. Put the benchmark images and the corresponding Karpathy annotations under the data root. Build the split indexes with `RetrievalDataset.make_coco_dataset_index` or `make_flickr30k_dataset_index` in [datasets.py](datasets.py). The COCO builder reads `dataset_coco.json` and creates `coco_retrieval.{train,val,test}.jsonl`. The Flickr30k builder writes `flickr30k.{train,val,test}.jsonl`.
+
 ```bash
-python run_beit3_finetuning.py --model ‘beit3_large_patch16_384’ --input_size 224 --task ‘coco_retrieval’ --batch_size 128 --layer_decay 0.65 --lr 2e-4 --epochs 30 --warmup_epochs 3 --drop_path 0.2 --sentencepiece_model ‘beit3.spm’ --data_path ‘path/to/your/dataset’ --output_dir 'coco_retrieval_output/' --log_dir '/coco_retrieval_log/' --weight_decay 0.05  --save_ckpt_freq 1 --finetune 'beit3_large_itc_patch16_224.pth' --num_max_bpe_tokens 64 --ffn_adapt --ffn_mode both --ffn_num 64 --ffn_adapter_scalar 0.6 --ffn_enhance
+python -m pip install -r requirements.txt
+python -m pip install wandb
 ```
-- `model` specifics the name of model we use in this experiments. 
-- `log_dir` is the folder dir that stores the ouput log.
-- `task`  specifics using coco or flickr30k dataset
-- `data_path` is the folder dir that stores the datasets.
-- `finetune` specifics the dir to pretrained weight of BEiT-3 model.
-- `ffn_adapt` specifics to use the Multiway-Adapter
-- `ffn_num` specifics the mid dimension of the NewKnowledge Extractor 
-- `ffn_enhance` specifics to use the Alignment Enhancer
 
+For example, generate the COCO indexes from the repository root after extracting the images and annotations:
 
+```python
+from datasets import RetrievalDataset
+from transformers import XLMRobertaTokenizer
+
+tokenizer = XLMRobertaTokenizer("beit3.spm")
+RetrievalDataset.make_coco_dataset_index("/path/to/coco", tokenizer)
+```
+
+## Fine-tune for retrieval
+
+This example uses the registered BEiT-3 Large retrieval model at 384 pixels with a 1024-dimensional encoder. The checkpoint loader can interpolate the positional embeddings when starting from the 224-pixel initialization. Set the dataset and weight paths before running on CUDA.
+
+```bash
+torchrun --standalone --nproc_per_node=1 run_beit3_finetuning.py \
+  --model beit3_large_patch16_384 --input_size 384 --d_model 1024 \
+  --task coco_retrieval --data_path /path/to/coco --sentencepiece_model beit3.spm \
+  --finetune /path/to/beit3_large_itc_patch16_224.pth \
+  --output_dir runs/coco --log_dir logs/coco --batch_size 128 \
+  --layer_decay 0.65 --lr 2e-4 --epochs 30 --warmup_epochs 3 \
+  --drop_path 0.2 --weight_decay 0.05 --save_ckpt_freq 1 --num_max_bpe_tokens 64 \
+  --ffn_adapt --ffn_mode both --ffn_num 64 --ffn_adapter_scalar 0.6 --ffn_enhance
+```
+
+Use a compatible `torchrun` launcher from your PyTorch installation. Increase `--nproc_per_node` for a multi-GPU run. `--batch_size` applies per process. For Flickr30k, select `--task flickr30k` and its prepared data directory.
+
+`--ffn_adapt` enables the adapters, `--ffn_num` sets the bottleneck dimension and `--ffn_enhance` enables the alignment enhancer. The runner creates experiment subdirectories under the output and log directories. For a trained checkpoint use the same model and adapter settings, supply its path to `--finetune` and add `--eval`. [Training and evaluation code](run_beit3_finetuning.py).
 
 ## Citation
 
-If you find this repository useful, please consider citing works:
-```
+
+```bibtex
 @article{long2023multiway,
   title={MultiWay-Adapater: Adapting large-scale multi-modal models for scalable image-text retrieval},
   author={Long, Zijun and Killick, George and McCreadie, Richard and Camarasa, Gerardo Aragon},
@@ -31,8 +55,6 @@ If you find this repository useful, please consider citing works:
 ```
 
 
-## Acknowledgement
+## Acknowledgments
 
 This repository is built using the [BEiT-3](https://github.com/microsoft/unilm/tree/master/beit3) repository and the [timm](https://github.com/rwightman/pytorch-image-models) library.
-
-
