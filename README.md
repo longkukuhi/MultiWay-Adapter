@@ -2,6 +2,12 @@
 
 MultiWay-Adapter adapts a BEiT-3 vision-language encoder for image-to-text and text-to-image retrieval. The adapter learns task-specific features while an alignment enhancer helps match the two modalities. This repository includes the model, retrieval dataset preparation code and fine-tuning entry point. [Paper](https://arxiv.org/abs/2309.01516).
 
+## Contact
+
+I completed my PhD at the University of Glasgow and have since left the university. I no longer receive email at my Glasgow address. If you have questions about this work, please email me at <longkukuhi@gmail.com>.
+
+— Zijun Long
+
 ## Prepare an experiment
 
 1. Use a CUDA PyTorch 1.x environment for the included training code. [utils.py](utils.py) imports `torch._six`. Install the [dependencies](requirements.txt) and the `wandb` package, which the runner imports even when its logging flag is off.
