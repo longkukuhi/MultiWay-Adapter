@@ -89,6 +89,9 @@ class EncoderLayer(nn.Module):
             self.alpha = 1.0
 
         if args.ffn_adapt:
+            # Older checkpoints routed the two named adapters to opposite modalities.
+            self.register_buffer("adapter_routing_version", torch.tensor(2))
+            self.legacy_adapters = False
             if args.ffn_mode == 'text':
                 self.adaptmlp_text = Adapter(self.args, dropout=0.1, bottleneck=args.ffn_num,
                                     init_option=args.ffn_adapter_init_option,
@@ -124,6 +127,44 @@ class EncoderLayer(nn.Module):
                     self.embed_dim,
                     self.args,
                 )
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        if self.args.ffn_adapt:
+            version_key = prefix + "adapter_routing_version"
+            if version_key not in state_dict and any(
+                prefix + name + ".down_proj.weight" in state_dict
+                for name in ("adaptmlp_text", "adaptmlp_vision")
+            ):
+                state_dict[version_key] = self.adapter_routing_version.new_tensor(1)
+            if version_key in state_dict:
+                self.legacy_adapters = int(state_dict[version_key]) == 1
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
+
+    def _apply_adapters(self, x, split, sequential=False):
+        if split is None:
+            split = getattr(self.ffn, "split_position", -1)
+        vision = getattr(self, "adaptmlp_vision", None)
+        text = getattr(self, "adaptmlp_text", None)
+        if self.legacy_adapters:
+            if sequential or split > 0:
+                return None
+            vision, text = text, vision
+        if split in (-1, 0):
+            adapter = vision if split == -1 else text
+            return adapter(x) if adapter is not None else None
+
+        image_tokens, text_tokens = x[:, :split], x[:, split:]
+        if vision is not None:
+            image_tokens = vision(image_tokens)
+        elif not sequential:
+            image_tokens = torch.zeros_like(image_tokens)
+        if text is not None:
+            text_tokens = text(text_tokens)
+        elif not sequential:
+            text_tokens = torch.zeros_like(text_tokens)
+        return torch.cat([image_tokens, text_tokens], dim=1)
 
     def build_ffn(self, embed_dim, args):
         return FeedForwardNetwork(
@@ -180,24 +221,9 @@ class EncoderLayer(nn.Module):
         if not self.normalize_before:
             x = self.self_attn_layer_norm(x)
 
-        # using adapter here
-        if self.ffn.split_position == -1 and self.args.ffn_adapt and self.args.ffn_mode in ['text', 'both']:
-            adapt_x  =  self.adaptmlp_text(x)
-        elif self.ffn.split_position == 0 and self.args.ffn_adapt and self.args.ffn_mode in ['vision', 'both']:
-            adapt_x  = self.adaptmlp_vision(x)
-        # elif self.args.ffn_mode == 'both':
-        #     x1, x2 = torch.split(
-        #         x,
-        #         [self.ffn.split_position, x.size(self.ffn.dim) - self.ffn.split_position],
-        #         dim=self.ffn.dim,
-        #     )
-        #
-        #     y1, y2 = self.adaptmlp_text(x1), self.adaptmlp_vision(x2)
-        #     adapt_x  =  torch.cat([y1, y2], dim=self.dim)
-
-        # if self.args.ffn_adapt and self.args.ffn_option == 'parallel':
-        #     adapt_x = self.adaptmlp(x, add_residual=False)
-
+        parallel_adapter = None
+        if self.args.ffn_adapt and self.args.ffn_option == 'parallel':
+            parallel_adapter = self._apply_adapters(x, multiway_split_position)
 
         residual = x
         if self.normalize_before:
@@ -215,19 +241,12 @@ class EncoderLayer(nn.Module):
         if self.drop_path is not None:
             x = self.drop_path(x)
 
-        # inter result here
-        if self.args.ffn_adapt:
-            try:
-                if self.args.ffn_option == 'sequential':
-                    x = self.adaptmlp(x)
-                elif self.args.ffn_option == 'parallel':
-                    # optional
-                    # x = self.residual_connection(x, residual)
-                    x = x + adapt_x
-                else:
-                    raise ValueError(self.config.ffn_adapt)
-            except:
-                pass
+        if parallel_adapter is not None:
+            x = x + parallel_adapter
+        elif self.args.ffn_adapt and self.args.ffn_option == 'sequential':
+            adapted = self._apply_adapters(x, multiway_split_position, sequential=True)
+            if adapted is not None:
+                x = adapted
 
         x = self.residual_connection(x, residual)
 

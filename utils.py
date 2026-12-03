@@ -21,7 +21,6 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from torch._six import inf
 from torchmetrics import Metric
 from tensorboardX import SummaryWriter
 
@@ -369,7 +368,7 @@ def load_state_dict(model, state_dict, prefix='', ignore_missing="relative_posit
         print("Ignored weights of {} not initialized from pretrained model: {}".format(
             model.__class__.__name__, ignore_missing_keys))
     if len(error_msgs) > 0:
-        print('\n'.join(error_msgs))
+        raise RuntimeError('\n'.join(error_msgs))
     return missing_keys
 
 class NativeScalerWithGradNormCount:
@@ -409,7 +408,7 @@ def get_grad_norm_(parameters, norm_type: float = 2.0) -> torch.Tensor:
     if len(parameters) == 0:
         return torch.tensor(0.)
     device = parameters[0].grad.device
-    if norm_type == inf:
+    if norm_type == math.inf:
         total_norm = max(p.grad.detach().abs().max().to(device) for p in parameters)
     else:
         total_norm = torch.norm(torch.stack([torch.norm(p.grad.detach(), norm_type).to(device) for p in parameters]), norm_type)
@@ -423,7 +422,8 @@ def cosine_scheduler(base_value, final_value, epochs, niter_per_ep, warmup_epoch
     if warmup_steps > 0:
         warmup_iters = warmup_steps
     print("Set warmup steps = %d" % warmup_iters)
-    if warmup_epochs > 0:
+    warmup_iters = min(warmup_iters, epochs * niter_per_ep)
+    if warmup_iters > 0:
         warmup_schedule = np.linspace(start_warmup_value, base_value, warmup_iters)
 
     if sched_type == "cos":
@@ -469,7 +469,7 @@ def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, mode
     output_dir = Path(args.output_dir)
     if loss_scaler is not None:
         # torch.amp
-        if args.auto_resume and len(args.resume) == 0:
+        if args.output_dir and args.auto_resume and len(args.resume) == 0:
             import glob
             all_checkpoints = glob.glob(os.path.join(output_dir, 'checkpoint-*.pth'))
             latest_ckpt = -1
@@ -489,7 +489,7 @@ def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, mode
                 checkpoint = torch.load(args.resume, map_location='cpu')
             model_without_ddp.load_state_dict(checkpoint['model'])
             print("Resume checkpoint %s" % args.resume)
-            if 'optimizer' in checkpoint and 'epoch' in checkpoint:
+            if not args.eval and 'optimizer' in checkpoint and 'epoch' in checkpoint:
                 optimizer.load_state_dict(checkpoint['optimizer'])
                 args.start_epoch = checkpoint['epoch'] + 1
                 if hasattr(args, 'model_ema') and args.model_ema:
@@ -538,7 +538,7 @@ def load_model_and_may_interpolate(ckpt_path, model, model_key, model_prefix):
     
     state_dict = model.state_dict()
     for k in ['head.weight', 'head.bias']:
-        if k in checkpoint_model and checkpoint_model[k].shape != state_dict[k].shape:
+        if k in checkpoint_model and (k not in state_dict or checkpoint_model[k].shape != state_dict[k].shape):
             print(f"Removing key {k} from pretrained checkpoint")
             del checkpoint_model[k]
 
@@ -849,7 +849,7 @@ class BeamHypotheses(object):
 def dump_predictions(args, result, file_suffix):
     global_rank = get_rank()
     jsons = None
-    if global_rank >= 0:
+    if get_world_size() > 1:
         output_file = os.path.join(args.task_cache_path, f"submit_{global_rank}_{file_suffix}.json")
         with open(output_file, "w") as fp:
             json.dump(result, fp, indent=2)

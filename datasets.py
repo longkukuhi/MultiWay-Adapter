@@ -63,7 +63,7 @@ class BaseDataset(torch.utils.data.Dataset):
 
     def _get_text_segment(self, text_segment, max_len=None):
         if isinstance(text_segment, str):
-            tokens = self.tokenizer.tokenize(text_segment)
+            tokens = self.tokenizer.convert_tokens_to_ids(self.tokenizer.tokenize(text_segment))
         else:
             tokens = text_segment[:]
         if len(tokens) == 0:
@@ -847,4 +847,4 @@ def create_downstream_dataset(args, is_eval=False):
     else:
         return \
             create_dataset_by_split(args, split="train", is_train=True), \
-            create_dataset_by_split(args, split="val", is_train=True)
+            create_dataset_by_split(args, split="val", is_train=False)

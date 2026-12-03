@@ -117,7 +117,12 @@ class RetrievalHandler(TaskHandler):
             "loss": loss, 
         }
 
-    def before_eval(self, metric_logger, **kwargs):
+    def before_eval(self, metric_logger, data_loader, **kwargs):
+        self.distributed_eval = (
+            isinstance(data_loader.sampler, torch.utils.data.DistributedSampler)
+            and utils.get_world_size() > 1
+        )
+        self.num_pairs = len(data_loader.dataset)
         self.image_feats.clear()
         self.text_feats.clear()
         self.image_ids.clear()
@@ -132,53 +137,49 @@ class RetrievalHandler(TaskHandler):
         self.text_feats.append(language_cls.clone())
         self.image_ids.append(image_id.clone())
     
+    @staticmethod
+    def _recalls(queries, gallery, query_ids, gallery_ids, transpose=False,
+                 max_score_elements=1024 * 1024):
+        cutoffs = (1, 5, 10)
+        hits = torch.zeros(len(cutoffs), dtype=torch.long, device=queries.device)
+        chunk_size = max(1, max_score_elements // len(gallery))
+        for start in range(0, len(queries), chunk_size):
+            batch = queries[start:start + chunk_size]
+            # Keep the original image-by-text matmul orientation in both directions.
+            scores = (gallery @ batch.T).T if transpose else batch @ gallery.T
+            targets = query_ids[start:start + len(batch), None]
+            for index, k in enumerate(cutoffs):
+                # Run topk separately at each cutoff, including for tied scores.
+                ranked = scores.topk(min(k, len(gallery)), dim=1).indices
+                hits[index] += (targets == gallery_ids[ranked]).any(dim=1).sum()
+        return (hits.float() / len(queries)).unbind()
+
     def after_eval(self, **kwargs):
-        image_feats = {}
-        for feats, ids in zip(self.image_feats, self.image_ids):
-            for i, _idx in enumerate(ids):
-                idx = _idx.item()
-                if idx not in image_feats:
-                    image_feats[idx] = feats[i]
-        
-        tiids = torch.cat(self.image_ids, dim=0)
-        iids = []
-        sorted_tensors = []
-        for key in sorted(image_feats.keys()):
-            sorted_tensors.append(image_feats[key].view(1, -1))
-            iids.append(key)
+        image_rows = torch.cat(self.image_feats)
+        text_cls_feats = torch.cat(self.text_feats)
+        tiids = torch.cat(self.image_ids)
+        if self.distributed_eval:
+            def gather_rows(local_rows):
+                shards = [torch.empty_like(local_rows) for _ in range(utils.get_world_size())]
+                torch.distributed.all_gather(shards, local_rows)
+                # DistributedSampler assigns every world_size-th row to each rank.
+                # Interleave rank shards and remove the sampler's tail padding.
+                return torch.stack(shards, dim=1).flatten(0, 1)[:self.num_pairs]
 
-        image_cls_feats = torch.cat(sorted_tensors, dim=0)
-        text_cls_feats = torch.cat(self.text_feats, dim=0)
+            image_rows = gather_rows(image_rows)
+            text_cls_feats = gather_rows(text_cls_feats)
+            tiids = gather_rows(tiids)
 
-        scores = image_cls_feats @ text_cls_feats.t()
-        iids = torch.LongTensor(iids).to(scores.device)
+        first_rows = {}
+        for row, image_id in enumerate(tiids.tolist()):
+            first_rows.setdefault(image_id, row)
+        iids = sorted(first_rows)
+        image_cls_feats = image_rows[[first_rows[image_id] for image_id in iids]]
 
-        print("scores: {}".format(scores.size()))
-        print("iids: {}".format(iids.size()))
-        print("tiids: {}".format(tiids.size()))
-
-        topk10 = scores.topk(10, dim=1)
-        topk5 = scores.topk(5, dim=1)
-        topk1 = scores.topk(1, dim=1)
-        
-        topk10_iids = tiids[topk10.indices]
-        topk5_iids = tiids[topk5.indices]
-        topk1_iids = tiids[topk1.indices]
-
-        tr_r10 = (iids.unsqueeze(1) == topk10_iids).float().max(dim=1)[0].mean()
-        tr_r5 = (iids.unsqueeze(1) == topk5_iids).float().max(dim=1)[0].mean()
-        tr_r1 = (iids.unsqueeze(1) == topk1_iids).float().max(dim=1)[0].mean()
-
-        topk10 = scores.topk(10, dim=0)
-        topk5 = scores.topk(5, dim=0)
-        topk1 = scores.topk(1, dim=0)
-        topk10_iids = iids[topk10.indices]
-        topk5_iids = iids[topk5.indices]
-        topk1_iids = iids[topk1.indices]
-
-        ir_r10 = (tiids.unsqueeze(0) == topk10_iids).float().max(dim=0)[0].mean()
-        ir_r5 = (tiids.unsqueeze(0) == topk5_iids).float().max(dim=0)[0].mean()
-        ir_r1 = (tiids.unsqueeze(0) == topk1_iids).float().max(dim=0)[0].mean()
+        iids = tiids.new_tensor(iids)
+        tr_r1, tr_r5, tr_r10 = self._recalls(image_cls_feats, text_cls_feats, iids, tiids)
+        ir_r1, ir_r5, ir_r10 = self._recalls(text_cls_feats, image_cls_feats, tiids, iids,
+                                               transpose=True)
 
         eval_result = {
             "tr_r10": tr_r10.item() * 100.0, 
@@ -473,8 +474,14 @@ def train_one_epoch(
     else:
         optimizer.zero_grad()
 
+    num_batches = len(data_loader)
+    if loss_scaler is None and num_batches % update_freq:
+        raise ValueError("DeepSpeed requires complete gradient accumulation groups. "
+                         "Choose --update_freq that divides the number of training batches.")
     for data_iter_step, data in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
         step = data_iter_step // update_freq
+        group_size = min(update_freq, num_batches - step * update_freq)
+        update_grad = data_iter_step % update_freq + 1 == group_size
         global_step = start_steps + step  # global training iteration
         # Update LR & WD for the first acc
         if lr_schedule_values is not None and data_iter_step % update_freq == 0:
@@ -485,7 +492,7 @@ def train_one_epoch(
         for tensor_key in data.keys():
             data[tensor_key] = data[tensor_key].to(device, non_blocking=True)
             # print("input %s = %s" % (tensor_key, data[tensor_key]))
-            if loss_scaler is None and tensor_key.startswith("image"):
+            if loss_scaler is None and data[tensor_key].is_floating_point() and tensor_key.startswith("image"):
                 data[tensor_key] = data[tensor_key].half()
 
         # mixup for imagenet finetuning
@@ -509,11 +516,11 @@ def train_one_epoch(
             sys.exit(1)
 
         if loss_scaler is None:
-            loss /= update_freq
+            # DeepSpeed scales the loss by gradient_accumulation_steps in backward().
             model.backward(loss)
             model.step()
 
-            if (data_iter_step + 1) % update_freq == 0:
+            if update_grad:
                 # model.zero_grad()
                 # Deepspeed will call step() & model.zero_grad() automatic
                 if model_ema is not None:
@@ -523,17 +530,18 @@ def train_one_epoch(
         else:
             # this attribute is added by timm on one optimizer (adahessian)
             is_second_order = hasattr(optimizer, 'is_second_order') and optimizer.is_second_order
-            loss /= update_freq
+            loss = loss / group_size
             grad_norm = loss_scaler(loss, optimizer, clip_grad=max_norm,
                                     parameters=model.parameters(), create_graph=is_second_order,
-                                    update_grad=(data_iter_step + 1) % update_freq == 0)
-            if (data_iter_step + 1) % update_freq == 0:
+                                    update_grad=update_grad)
+            if update_grad:
                 optimizer.zero_grad()
                 if model_ema is not None:
                     model_ema.update(model)
-            loss_scale_value = loss_scaler.state_dict()["scale"]
+            loss_scale_value = loss_scaler.state_dict().get("scale", 1.0)
 
-        torch.cuda.synchronize()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
 
         metric_logger.update(loss=loss_value)
         metric_logger.update(loss_scale=loss_scale_value)

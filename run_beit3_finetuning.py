@@ -9,6 +9,7 @@ import argparse
 import datetime
 import numpy as np
 import time
+import random
 import torch
 import torch.backends.cudnn as cudnn
 import json
@@ -27,15 +28,14 @@ from datasets import create_downstream_dataset
 from utils import NativeScalerWithGradNormCount as NativeScaler
 import utils
 import modeling_finetune
-import wandb
 import warnings
 warnings.filterwarnings("ignore")
 
 def get_args():
-    parser = argparse.ArgumentParser('BEiT fine-tuning and evaluation script for image classification', add_help=False)
+    parser = argparse.ArgumentParser('BEiT fine-tuning and evaluation script for image classification', add_help=True)
 
     # Model parameters
-    parser.add_argument('--model', default='beit_base_patch16_224', type=str, metavar='MODEL',
+    parser.add_argument('--model', default='beit3_base_patch16_224', type=str, metavar='MODEL',
                         help='Name of model to train')
     parser.add_argument('--task', type=str, required=True, 
                         choices=['nlvr2', 'vqav2', 'flickr30k', 'coco_retrieval', 'coco_captioning', 'nocaps', 'imagenet'], 
@@ -138,7 +138,7 @@ def get_args():
     # distributed training parameters
     parser.add_argument('--world_size', default=1, type=int,
                         help='number of distributed processes')
-    parser.add_argument('--local_rank', default=-1, type=int)
+    parser.add_argument('--local_rank', '--local-rank', default=-1, type=int)
     parser.add_argument('--dist_on_itp', action='store_true')
     parser.add_argument('--dist_url', default='env://',
                         help='url used to set up distributed training')
@@ -208,17 +208,17 @@ def get_args():
     parser.add_argument('--ffn_adapter_init_option', type=str, default='lora',
                         help=')')
     parser.add_argument('--ffn_enhance', default=False, action='store_true', help='whether activate AdaptFormer')
-    parser.add_argument('--ffn_mode', default="both", type=str,)
+    parser.add_argument('--ffn_mode', default='both', choices=('text', 'vision', 'both'))
 
     parser.add_argument('--ffn_adapter_scalar', default="0.1", type=str,
                         help='ffn_adapter_scalar')
     parser.add_argument('--ffn_adapter_layernorm_option', default="none", type=str,
                         help='ffn_adapter_layernorm_option')
-    parser.add_argument('--ffn_option', default="parallel", type=str,
+    parser.add_argument('--ffn_option', default='parallel', choices=('parallel', 'sequential'),
                         help='ffn_option')
     parser.add_argument('--d_model', default=768,type=int, help='d_model')
     parser.add_argument('--fulltune', default=False, action='store_true', help='full finetune model')
-    parser.add_argument('--loss', default='both', type=str, help='ffn_adapter_init')
+    parser.add_argument('--loss', default='both', choices=('vision', 'text', 'both'), help='ffn_adapter_init')
 
     known_args, _ = parser.parse_known_args()
 
@@ -254,7 +254,7 @@ def main(args, ds_init):
     seed = args.seed + utils.get_rank()
     torch.manual_seed(seed)
     np.random.seed(seed)
-    # random.seed(seed)
+    random.seed(seed)
 
     cudnn.benchmark = True
 
@@ -263,13 +263,14 @@ def main(args, ds_init):
     else:
         exp_tag = f"{args.model}_{args.ffn_mode}mode_{args.ffn_num}ffn_num_{args.ffn_adapter_scalar}raito_{args.ffn_enhance}enheancemlp_{args.seed}seed_{args.epochs}epochs_{args.task}tasks_{args.finetune.split('/')[-1]}/"
 
-    args.log_dir = os.path.join(args.log_dir, exp_tag)
+    if args.log_dir:
+        args.log_dir = os.path.join(args.log_dir, exp_tag)
+    if args.output_dir:
+        args.output_dir = os.path.join(args.output_dir, exp_tag)
+        if utils.is_main_process():
+            os.makedirs(args.output_dir, exist_ok=True)
 
-    args.output_dir = os.path.join(args.output_dir, exp_tag)
-    if utils.get_rank() == 0 and args.log_dir is not None:
-        os.makedirs(args.output_dir, exist_ok=True)
-
-    if utils.get_rank() == 0 and args.log_dir is not None:
+    if utils.is_main_process() and args.log_dir:
         os.makedirs(args.log_dir, exist_ok=True)
         log_writer = utils.TensorboardLogger(log_dir=args.log_dir)
     else:
@@ -277,6 +278,7 @@ def main(args, ds_init):
 
     # initial wandb
     if utils.is_main_process() and args.enable_wandb:
+        import wandb
         wandb_config = {
             'lr': args.lr,
             'batch_size': args.batch_size,
@@ -298,19 +300,14 @@ def main(args, ds_init):
                    config=wandb_config, save_code=True)
 
 
-    data_loader_train, data_loader_val = create_downstream_dataset(args)
-    data_loader_val = create_downstream_dataset(args, is_eval=True)
-    if not args.model.endswith(args.task):
-        if args.task in ("flickr30k", "coco_retrieval"):
-            model_config = "%s_retrieval" % args.model
-        elif args.task in ("coco_captioning", "nocaps"):
-            model_config = "%s_captioning" % args.model
-        elif args.task in ("imagenet"):
-            model_config = "%s_imageclassification" % args.model
-        else:
-            model_config = "%s_%s" % (args.model, args.task)
-    else:
-        model_config = args.model
+    model_task = {
+        "flickr30k": "retrieval", "coco_retrieval": "retrieval",
+        "coco_captioning": "captioning", "nocaps": "captioning",
+        "imagenet": "imageclassification",
+    }.get(args.task, args.task)
+    model_config = args.model
+    if not model_config.endswith("_" + model_task):
+        model_config += "_" + model_task
     print("model_config = %s" % model_config)
     model = create_model(
         model_config,
@@ -337,11 +334,12 @@ def main(args, ds_init):
 
     # free all but adapter
     if args.ffn_adapt and not args.fulltune and not args.eval:
+        if missing_key is None:
+            raise ValueError("Adapter fine-tuning requires a pretrained backbone via --finetune.")
         for name, p in model.named_parameters():
-            if name in missing_key:
-                p.requires_grad = True
-            else:
-                p.requires_grad = False if not args.fulltune else True
+            is_adapter = any(part in ("adaptmlp_text", "adaptmlp_vision", "enhancemlp")
+                             for part in name.split("."))
+            p.requires_grad = is_adapter or name in missing_key
 
     model.to(device)
 
@@ -360,14 +358,6 @@ def main(args, ds_init):
 
     # print("Model = %s" % str(model_without_ddp))
     print('number of params:', n_parameters)
-
-    total_batch_size = args.batch_size * args.update_freq * utils.get_world_size()
-    num_training_steps_per_epoch = len(data_loader_train.dataset) // total_batch_size
-    print("LR = %.8f" % args.lr)
-    print("Batch size = %d" % total_batch_size)
-    print("Update frequent = %d" % args.update_freq)
-    print("Number of training examples = %d" % len(data_loader_train.dataset))
-    print("Number of training training per epoch = %d" % num_training_steps_per_epoch)
 
     num_layers = model_without_ddp.get_num_layers()
     if args.layer_decay < 1.0:
@@ -409,11 +399,6 @@ def main(args, ds_init):
             get_layer_scale=assigner.get_scale if assigner is not None else None)
         loss_scaler = NativeScaler()
 
-    lr_schedule_values = utils.cosine_scheduler(
-        args.lr, args.min_lr, args.epochs, num_training_steps_per_epoch,
-        warmup_epochs=args.warmup_epochs, warmup_steps=args.warmup_steps,
-    )
-
     utils.auto_load_model(
         args=args, model=model, model_without_ddp=model_without_ddp,
         optimizer=optimizer, loss_scaler=loss_scaler, model_ema=model_ema)
@@ -451,15 +436,23 @@ def main(args, ds_init):
                 utils.write_result_to_jsonl(captioning_result, result_file)
             exit(0)
 
+    data_loader_train, data_loader_val = create_downstream_dataset(args)
+    if args.update_freq < 1 or not len(data_loader_train):
+        raise ValueError("Training requires a positive --update_freq and at least one batch.")
+    num_training_steps_per_epoch = (len(data_loader_train) + args.update_freq - 1) // args.update_freq
+    lr_schedule_values = utils.cosine_scheduler(
+        args.lr, args.min_lr, args.epochs, num_training_steps_per_epoch,
+        warmup_epochs=args.warmup_epochs, warmup_steps=args.warmup_steps,
+    )
+
     print(f"Start training for {args.epochs} epochs")
     start_time = time.time()
 
     max_accuracy = 0.0
     for epoch in range(args.start_epoch, args.epochs):
-        if args.distributed:
-            data_loader_train.sampler.set_epoch(epoch)
+        data_loader_train.sampler.set_epoch(epoch)
         if log_writer is not None:
-            log_writer.set_step(epoch * num_training_steps_per_epoch * args.update_freq)
+            log_writer.set_step(epoch * len(data_loader_train))
         train_stats = train_one_epoch(
             model, data_loader_train, optimizer, device, task_handler, epoch, 
             epoch * num_training_steps_per_epoch, lr_schedule_values, loss_scaler, 
@@ -481,7 +474,8 @@ def main(args, ds_init):
                 if utils.is_main_process():
                     test_stats = utils.coco_caption_eval(args.output_dir, prediction_file, "{}_val".format(args.task))
                     utils.write_result_to_jsonl(test_stats, result_file)
-                torch.distributed.barrier()
+                if args.distributed:
+                    torch.distributed.barrier()
                 if not utils.is_main_process():
                     test_stats = utils.read_result_from_jsonl(result_file)
 
